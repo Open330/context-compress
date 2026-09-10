@@ -465,14 +465,20 @@ describe("fetch-command detection (RPF-062)", () => {
 			"ls | xargs curl",
 		];
 		for (const command of denied) {
-			const out = runHook({ tool_name: "Bash", tool_input: { command } }, { CONTEXT_COMPRESS_BLOCK_CURL: "1" });
+			const out = runHook(
+				{ tool_name: "Bash", tool_input: { command } },
+				{ CONTEXT_COMPRESS_BLOCK_CURL: "1" },
+			);
 			assert.match(out, /"deny"/, `should be denied: ${command}`);
 		}
 	});
 
 	it("does not fire on words that merely contain a tool name", () => {
 		for (const command of ["echo curling the data", "ls curl-results/", "git log --oneline"]) {
-			const out = runHook({ tool_name: "Bash", tool_input: { command } }, { CONTEXT_COMPRESS_BLOCK_CURL: "1" });
+			const out = runHook(
+				{ tool_name: "Bash", tool_input: { command } },
+				{ CONTEXT_COMPRESS_BLOCK_CURL: "1" },
+			);
 			assert.doesNotMatch(out, /"deny"/, `should be allowed: ${command}`);
 		}
 	});
@@ -552,4 +558,57 @@ describe("pretooluse hook — heredoc bodies and opt-out hints", () => {
 		assert.match(reason, /settings\.json/);
 		assert.match(reason, /does NOT work/);
 	});
+});
+
+describe("quoted text is data, not shell syntax", () => {
+	function decisionFor(command: string): string | undefined {
+		const output = runHook({ tool_name: "Bash", tool_input: { command } });
+		if (!output.trim()) return undefined;
+		const parsed = JSON.parse(output) as {
+			hookSpecificOutput: { permissionDecision?: string };
+		};
+		return parsed.hookSpecificOutput.permissionDecision;
+	}
+
+	// Both of these were denied. The detector split on operators and stripped
+	// quotes at word edges, so text inside a quoted argument was read as shell
+	// syntax: `'curl|wget'` was split at its own pipe into a segment beginning
+	// `wget'`, and `"curl/wget blocked"` was cut into `"curl/wget` + `blocked"`,
+	// whose first piece basenamed at the slash to a tool name. Grepping for the
+	// hook's own message was enough to trip it — twice in one session.
+	for (const [label, command] of [
+		["a pipe inside a search pattern", "rg 'curl|wget' docs/"],
+		["a slash inside a quoted pattern", 'grep -n "curl/wget blocked" src/x.ts'],
+		["both, behind a wrapper", 'timeout 30 grep -n "curl/wget blocked" src/x.ts'],
+		["a quoted pipe that is not an operator", 'echo "a | b" && grep curl notes.md'],
+		["a tool name in a commit message", "git commit -m 'stop curl from leaking'"],
+		["a tool name in a git pathspec", "git log --grep='curl|wget' --oneline"],
+		["a tool name as a JSON key", 'jq -r ".curl" data.json'],
+		["a tool name as a sed replacement", 'sed -i "s/curl/fetch/g" README.md'],
+		["a tool name as a package argument", "npm ls curl"],
+		["a path that ends in a tool name", "ls /usr/bin/wget"],
+	] as const) {
+		it(`allows ${label}`, () => {
+			assert.notStrictEqual(decisionFor(command), "deny", command);
+		});
+	}
+
+	// The quote handling must not open a hole: these are real invocations.
+	for (const [label, command] of [
+		["a bare invocation", "curl -sL https://example.com"],
+		["a path-qualified invocation", "/usr/bin/curl -s https://example.com"],
+		["behind timeout", "timeout 10 curl -s https://x"],
+		["behind sudo with a flag value", "sudo -u nobody curl https://x"],
+		["behind chained wrappers", "nice -n 19 ionice -c3 curl https://x"],
+		["after &&", "echo hi && curl https://x"],
+		["inside a for loop body", "for u in a b; do curl $u; done"],
+		// A quoted argument is data everywhere EXCEPT after a shell's -c, where it
+		// is a script — so that one is scanned as commands rather than skipped.
+		["as a shell -c script", 'bash -c "curl https://x"'],
+		["as a shell -c script behind sudo", 'sudo bash -c "curl https://x"'],
+	] as const) {
+		it(`still denies ${label}`, () => {
+			assert.strictEqual(decisionFor(command), "deny", command);
+		});
+	}
 });

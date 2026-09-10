@@ -249,6 +249,103 @@ function respond(output: Record<string, unknown>): void {
  * `&&`, `||`, `;`, or a subshell) and compares its basename, so a path-qualified
  * or quoted invocation is recognized too.
  */
+/** One shell word, and whether it arrived quoted. */
+interface Word {
+	text: string;
+	quoted: boolean;
+}
+
+/**
+ * Split a command into words the way a shell would, so quoted text stays data.
+ *
+ * The previous version split on whitespace and stripped quotes at the edges of
+ * each piece. `"curl/wget blocked"` therefore became the two words
+ * `"curl/wget` and `blocked"`, and basenaming the first at `/` produced `wget`
+ * — a tool name that only ever existed inside a grep pattern.
+ */
+function tokenize(segment: string): Word[] {
+	const words: Word[] = [];
+	let text = "";
+	let quoted = false;
+	let started = false;
+	let quote: string | null = null;
+
+	const flush = (): void => {
+		if (started) words.push({ text, quoted });
+		text = "";
+		quoted = false;
+		started = false;
+	};
+
+	for (let i = 0; i < segment.length; i++) {
+		const ch = segment[i];
+		if (quote !== null) {
+			if (ch === quote) quote = null;
+			else text += ch;
+			started = true;
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+			quoted = true;
+			started = true;
+		} else if (/\s/.test(ch)) {
+			flush();
+		} else if (ch === "\\" && i + 1 < segment.length) {
+			text += segment[++i];
+			started = true;
+		} else {
+			text += ch;
+			started = true;
+		}
+	}
+	flush();
+	return words;
+}
+
+/**
+ * Split at command boundaries, ignoring operators inside quotes.
+ *
+ * `rg 'curl|wget' docs/` is one command. Splitting at that pipe produced the
+ * segment `wget' docs/`, whose first word basenamed to a tool name.
+ */
+function splitCommandPositions(command: string): string[] {
+	const segments: string[] = [];
+	let current = "";
+	let quote: string | null = null;
+
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote !== null) {
+			if (ch === quote) quote = null;
+			current += ch;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			current += ch + command[++i];
+			continue;
+		}
+		const pair = command.slice(i, i + 2);
+		if (pair === "&&" || pair === "||" || pair === "$(") {
+			segments.push(current);
+			current = "";
+			i += 1;
+			continue;
+		}
+		if (ch === "|" || ch === ";" || ch === "\n" || ch === "`" || ch === "(") {
+			segments.push(current);
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	segments.push(current);
+	return segments;
+}
+
 /** Does one command segment start with a download tool, seeing past wrappers? */
 function segmentInvokesFetchTool(segment: string): boolean {
 	const FETCH_TOOLS = /^(curl|wget\d*|aria2c|httpie|http|xh)$/i;
@@ -260,16 +357,17 @@ function segmentInvokesFetchTool(segment: string): boolean {
 	const KEYWORDS = /^(do|then|else|elif|if|while|until|for|done|fi|exec|then;|\{)$/i;
 	// A wrapper's own operands: `timeout 10`, `nice -n 10`, `sudo -u nobody`.
 	const OPERAND = /^(\d+[smhd]?|[A-Za-z_][\w.-]*)$/;
+	// `bash -c "<script>"` carries commands, unlike every other quoted argument.
+	const SHELLS = /^(bash|sh|zsh|dash|ksh|ash)$/i;
 
-	const basenameOf = (word: string): string =>
-		word
-			.replace(/^["']|["']$/g, "")
-			.split(/[\\/]/)
-			.pop() ?? "";
+	// A quoted word is a literal, so its slashes are not a path: `"curl"` is an
+	// invocation, `"curl/wget blocked"` is a grep pattern.
+	const basenameOf = (word: Word): string =>
+		word.quoted ? word.text : (word.text.split(/[\\/]/).pop() ?? "");
 
-	// Walk the leading words, skipping environment assignments (`FOO=1 curl …`),
-	// wrappers, and their flags and operands.
-	// Two failures bracket this loop, so it is written to the shape of both.
+	const words = tokenize(segment);
+
+	// Two failures bracket the walk below, so it is written to the shape of both.
 	// Scanning every word denied `sudo apt install <tool>` and `timeout 5 npm ls
 	// <tool>`, because the tool name appeared as an ARGUMENT to apt and npm.
 	// Consuming exactly one operand after a wrapper then allowed `sudo -u nobody
@@ -283,15 +381,24 @@ function segmentInvokesFetchTool(segment: string): boolean {
 	let sawWrapper = false;
 	let skippedOperand = false;
 	const NUMERIC_OPERAND = /^\d+[smhd]?$/;
-	for (const word of segment.trim().split(/\s+/).filter(Boolean)) {
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue; // env assignment
-		if (word.startsWith("-")) {
+
+	for (let i = 0; i < words.length; i++) {
+		const word = words[i];
+		if (!word.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word.text)) continue; // env assignment
+		if (!word.quoted && word.text.startsWith("-")) {
 			// A flag re-opens the wrapper's own arguments: its value is not a command.
 			skippedOperand = false;
 			continue;
 		}
 		const basename = basenameOf(word);
 		if (FETCH_TOOLS.test(basename)) return true;
+		if (SHELLS.test(basename)) {
+			// The argument to -c is a script, so scan it as one.
+			const rest = words.slice(i + 1);
+			const flag = rest.findIndex((w) => w.text === "-c");
+			const script = flag >= 0 ? rest[flag + 1] : undefined;
+			return script !== undefined && isFetchCommand(script.text);
+		}
 		if (RUNNERS.test(basename)) {
 			sawWrapper = true;
 			skippedOperand = false;
@@ -312,7 +419,7 @@ function segmentInvokesFetchTool(segment: string): boolean {
  * Remove heredoc bodies before looking for command positions.
  *
  * isFetchCommand treats every newline as a command boundary. That is right for
- * a script and wrong for a heredoc: `python3 - <<\'PY\' … PY` carries arbitrary
+ * a script and wrong for a heredoc: `python3 - <<'PY' … PY` carries arbitrary
  * text, and any line inside it that happened to start with a tool name — after
  * the env-assignment skip, `VAR=0 <tool>` inside a comment was enough — was read
  * as an invocation. Writing a commit message, a doc block or a test fixture that
@@ -333,10 +440,19 @@ function stripHeredocBodies(command: string): string {
 }
 
 function isFetchCommand(command: string): boolean {
-	return stripHeredocBodies(command)
-		.split(/\||&&|\|\||;|\n|\$\(|`|\(/)
-		.some(segmentInvokesFetchTool);
+	return splitCommandPositions(stripHeredocBodies(command)).some(segmentInvokesFetchTool);
 }
+
+/**
+ * Some clients load MCP tool schemas on demand rather than up front.
+ *
+ * Every redirect below names an mcp__ tool. Where schemas are deferred that name
+ * is not callable yet, and a model that does not know to load it first reads the
+ * redirect as a dead end and falls back to whatever Bash still allows — which is
+ * how a run can hit the same denial four times and never use the alternative.
+ */
+const LOAD_HINT =
+	"If these tools are not already in your tool list, their schemas load on demand \u2014 load them first, then call.";
 
 // ─── Bash: redirect data-fetching commands ───
 if (tool === "Bash") {
@@ -355,7 +471,7 @@ if (tool === "Bash") {
 	if (blockCurl && isFetchCommand(command)) {
 		respond({
 			permissionDecision: "deny",
-			permissionDecisionReason: `${TOOL_PREFIX}: curl/wget blocked. Use mcp__${TOOL_PREFIX}__fetch_and_index(url, source) to fetch URLs, or mcp__${TOOL_PREFIX}__execute(language, code) to run HTTP calls in sandbox. ${optOutHint("CONTEXT_COMPRESS_BLOCK_CURL")}`,
+			permissionDecisionReason: `${TOOL_PREFIX}: curl/wget blocked. Use mcp__${TOOL_PREFIX}__fetch_and_index(url, source) to fetch URLs, or mcp__${TOOL_PREFIX}__execute(language, code) to run HTTP calls in sandbox. ${LOAD_HINT} ${optOutHint("CONTEXT_COMPRESS_BLOCK_CURL")}`,
 		});
 	}
 
@@ -368,7 +484,7 @@ if (tool === "Bash") {
 	) {
 		respond({
 			permissionDecision: "deny",
-			permissionDecisionReason: `${TOOL_PREFIX}: Inline HTTP blocked. Use mcp__${TOOL_PREFIX}__execute(language, code) to run HTTP calls in sandbox, or mcp__${TOOL_PREFIX}__fetch_and_index(url, source) for web pages.`,
+			permissionDecisionReason: `${TOOL_PREFIX}: Inline HTTP blocked. Use mcp__${TOOL_PREFIX}__execute(language, code) to run HTTP calls in sandbox, or mcp__${TOOL_PREFIX}__fetch_and_index(url, source) for web pages. ${LOAD_HINT}`,
 		});
 	}
 
@@ -418,7 +534,7 @@ if (tool === "WebFetch" && blockWebFetch) {
 	const url = String(toolInput.url ?? "");
 	respond({
 		permissionDecision: "deny",
-		permissionDecisionReason: `${TOOL_PREFIX}: WebFetch blocked. Use mcp__${TOOL_PREFIX}__fetch_and_index(url: "${url}", source: "...") to fetch this URL in sandbox. Then use mcp__${TOOL_PREFIX}__search(queries: [...]) to query results.`,
+		permissionDecisionReason: `${TOOL_PREFIX}: WebFetch blocked. Use mcp__${TOOL_PREFIX}__fetch_and_index(url: "${url}", source: "...") to fetch this URL in sandbox. Then use mcp__${TOOL_PREFIX}__search(queries: [...]) to query results. ${LOAD_HINT}`,
 	});
 }
 
