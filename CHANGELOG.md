@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026.8.3 (2026-09-11)
+
+The rest of the hook, swept the same way: by invoking every branch rather than reading it.
+
+### Fixed
+
+- **Inline HTTP was blocked wherever the pattern appeared, not where it ran.** `requests.get(` / `fetch("http` / `http.get(` were matched against the raw command string, so five of ten realistic commands were denied: searching for the call with grep, a commit message mentioning it, a `sed` rewriting it, an `echo` about it, and a heredoc *authoring* a Python file that used it. Writing this changelog entry tripped the shipped version of the check. Inline HTTP only matters when something executes it, so the interpreter must now be the command and the code must be its inline argument — found past `timeout 5` and `sudo` the same way a download tool is.
+- **`null` crashed the hook.** It is valid JSON, so it survived the parse and threw a TypeError on the first field read, exiting 1 with a stack trace. Every other malformed shape — a bare array, a string, a number, unparsable text — already fell through and allowed the call.
+- **Auto-wrap rewrote backgrounded commands.** `npm test &` became `wrap 'npm test &'`, whose shell forks and returns immediately, so `wrap` captured nothing and reported an empty result for a command that was still running. `&&`, `||`, `;`, `|` and redirections were all excluded; a lone `&` was not.
+
 ## 2026.8.2 (2026-09-11)
 
 The PreToolUse hook read quoted text as shell syntax, so ordinary commands that merely mentioned a download tool were denied.
