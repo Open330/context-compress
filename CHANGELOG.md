@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026.8.2 (2026-09-11)
+
+The PreToolUse hook read quoted text as shell syntax, so ordinary commands that merely mentioned a download tool were denied.
+
+### Fixed
+
+- **A search pattern containing a tool name was blocked.** `rg 'curl|wget' docs/` was split at the pipe *inside its own quoted pattern*, producing a segment that began `wget'`; `grep -n "curl/wget blocked" f` was cut at whitespace into `"curl/wget` and `blocked"`, and the first piece was basenamed at the slash down to a tool name. Grepping for the hook's own denial message was enough to trigger it. The detector now tokenizes the way a shell does: operators inside quotes are not boundaries, and a quoted word is a literal rather than a path.
+- **`bash -c "curl …"` was not detected.** A quoted argument is data everywhere except after a shell's `-c`, where it is a script. That one is now scanned as commands, closing an evasion the previous word-splitting missed.
+- **Every redirect named an MCP tool without saying it might need loading.** Clients that load MCP tool schemas on demand leave `mcp__context-compress__fetch_and_index` uncallable until its schema is fetched, so the redirect reads as a dead end and the model falls back to whatever Bash still allows — the same denial can repeat several times without the alternative ever being tried. All three messages now say the schemas load on demand.
+
 ## 2026.8.1 (2026-08-28)
 
 Three defects that only appear on a machine other than the one the release was built on.
