@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -611,4 +611,98 @@ describe("quoted text is data, not shell syntax", () => {
 			assert.strictEqual(decisionFor(command), "deny", command);
 		});
 	}
+});
+
+describe("inline HTTP is only blocked where something runs it", () => {
+	function decisionFor(command: string): string | undefined {
+		const output = runHook({ tool_name: "Bash", tool_input: { command } });
+		if (!output.trim()) return undefined;
+		const parsed = JSON.parse(output) as {
+			hookSpecificOutput: { permissionDecision?: string };
+		};
+		return parsed.hookSpecificOutput.permissionDecision;
+	}
+
+	// The test used to run three regexes over the whole command string, so the
+	// pattern only had to APPEAR anywhere. Searching for it, writing a commit
+	// message about it, rewriting it with sed, or authoring a Python file through
+	// a heredoc were all denied — five of ten realistic commands.
+	for (const [label, command] of [
+		["searching for the call", 'grep -rn "requests.get(" src/'],
+		["a commit message about it", "git commit -m 'replace requests.get( with httpx'"],
+		["rewriting it with sed", 'sed -i "s/requests.get(/httpx.get(/g" app.py'],
+		["echoing advice about it", 'echo "we should stop using requests.get()"'],
+		[
+			"authoring a file with a heredoc",
+			"cat <<'PY' > app.py\nimport requests\nrequests.get('https://x')\nPY",
+		],
+		["a file named after it", "ls -la http.get"],
+	] as const) {
+		it(`allows ${label}`, () => {
+			assert.notStrictEqual(decisionFor(command), "deny", command);
+		});
+	}
+
+	for (const [label, command] of [
+		["python -c", "python3 -c \"import requests; requests.get('https://x')\""],
+		["node -e", "node -e \"fetch('https://x')\""],
+		["behind a wrapper", "timeout 5 python3 -c \"requests.get('https://x')\""],
+		["behind sudo", "sudo python3 -c \"requests.get('https://x')\""],
+	] as const) {
+		it(`still denies ${label}`, () => {
+			assert.strictEqual(decisionFor(command), "deny", command);
+		});
+	}
+});
+
+describe("malformed payloads never crash the hook", () => {
+	// `null` is valid JSON, so it survived JSON.parse and then threw a TypeError
+	// on the first field read: the hook exited 1 with a stack trace, while every
+	// other malformed shape fell through and allowed the call.
+	for (const raw of ["null", "[1,2,3]", '"a string"', "42", "true", "", "not json"]) {
+		it(`exits cleanly on ${JSON.stringify(raw)}`, () => {
+			const r = spawnSync("node", ["--import", "tsx", hookPath], {
+				input: raw,
+				encoding: "utf-8",
+				env: Object.fromEntries(
+					Object.entries(process.env).filter(([k]) => !k.startsWith("CONTEXT_COMPRESS_")),
+				) as NodeJS.ProcessEnv,
+			});
+			assert.strictEqual(r.status, 0, `stderr: ${r.stderr}`);
+			assert.strictEqual(r.stderr.trim(), "", r.stderr);
+		});
+	}
+});
+
+describe("auto-wrap leaves backgrounded commands alone", () => {
+	it("does not wrap a command ending in &", () => {
+		// `wrap` captures until its child exits. A backgrounded job's shell forks
+		// and returns at once, so wrapping it produced an empty result for a
+		// command that was still running.
+		const output = runHook(
+			{ tool_name: "Bash", tool_input: { command: "npm test &" }, cwd: process.cwd() },
+			{ CONTEXT_COMPRESS_FILTER_BASH: "1" },
+		);
+		if (!output.trim()) return; // not wrapped at all — correct
+		const parsed = JSON.parse(output) as {
+			hookSpecificOutput: { updatedInput?: { command?: string } };
+		};
+		assert.strictEqual(
+			parsed.hookSpecificOutput.updatedInput,
+			undefined,
+			`a backgrounded command was wrapped: ${output}`,
+		);
+	});
+
+	it("still wraps the same command without the &", () => {
+		// Guards the exclusion from swallowing the feature it lives in.
+		const output = runHook(
+			{ tool_name: "Bash", tool_input: { command: "npm test" }, cwd: process.cwd() },
+			{ CONTEXT_COMPRESS_FILTER_BASH: "1" },
+		);
+		const parsed = JSON.parse(output) as {
+			hookSpecificOutput: { updatedInput?: { command?: string } };
+		};
+		assert.match(String(parsed.hookSpecificOutput.updatedInput?.command), /wrap/, output);
+	});
 });

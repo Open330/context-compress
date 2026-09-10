@@ -170,6 +170,10 @@ function shouldWrap(cmd: string, cwd: string): boolean {
 	// Don't wrap multi-statement scripts (semicolons, &&, ||) — too hard to
 	// reason about state side-effects across statements.
 	if (/&&|\|\||;/.test(trimmed)) return false;
+	// A lone `&` backgrounds the job. Wrapping it hands the whole thing to `wrap`,
+	// whose shell forks and returns immediately, so nothing is ever captured and
+	// the caller gets an empty result for a command that is still running.
+	if (/(?<!&)&(?!&)/.test(trimmed)) return false;
 	// Never-ending / interactive commands: buffered wrap captures stdout until
 	// exit, so these would hang with zero output until the Bash timeout.
 	if (/^(top|htop|watch)\b/.test(trimmed)) return false;
@@ -221,7 +225,15 @@ for await (const chunk of process.stdin) raw += chunk;
 
 let input: Record<string, unknown>;
 try {
-	input = JSON.parse(raw);
+	const parsed: unknown = JSON.parse(raw);
+	// `null`, `[1,2]` and `"x"` are all valid JSON. Only an object carries the
+	// PreToolUse payload, and reading a field off `null` threw a TypeError that
+	// left the hook exiting 1 with a stack trace — the one malformed shape that
+	// was not handled, while every other one fell through and allowed the call.
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+		process.exit(0);
+	}
+	input = parsed as Record<string, unknown>;
 } catch {
 	process.exit(0);
 }
@@ -346,41 +358,51 @@ function splitCommandPositions(command: string): string[] {
 	return segments;
 }
 
-/** Does one command segment start with a download tool, seeing past wrappers? */
-function segmentInvokesFetchTool(segment: string): boolean {
-	const FETCH_TOOLS = /^(curl|wget\d*|aria2c|httpie|http|xh)$/i;
-	// Wrappers that run the command that follows them, and shell keywords that
-	// introduce one. Skipping these catches `timeout 10 curl`, `nice -n 10 curl`,
-	// `sudo -u nobody curl`, and `for u in a b; do curl $u; done` without scanning
-	// arbitrary words, which would flag `man curl` and `echo curl`.
-	const RUNNERS = /^(xargs|env|sudo|doas|nohup|time|command|nice|stdbuf|timeout)$/i;
-	const KEYWORDS = /^(do|then|else|elif|if|while|until|for|done|fi|exec|then;|\{)$/i;
-	// A wrapper's own operands: `timeout 10`, `nice -n 10`, `sudo -u nobody`.
-	const OPERAND = /^(\d+[smhd]?|[A-Za-z_][\w.-]*)$/;
-	// `bash -c "<script>"` carries commands, unlike every other quoted argument.
-	const SHELLS = /^(bash|sh|zsh|dash|ksh|ash)$/i;
+/** A word reached while looking for a segment's command, with its basename. */
+interface Visited {
+	word: Word;
+	basename: string;
+	index: number;
+}
 
-	// A quoted word is a literal, so its slashes are not a path: `"curl"` is an
-	// invocation, `"curl/wget blocked"` is a grep pattern.
-	const basenameOf = (word: Word): string =>
-		word.quoted ? word.text : (word.text.split(/[\\/]/).pop() ?? "");
+// Wrappers that run the command that follows them, and shell keywords that
+// introduce one. Skipping these catches `timeout 10 curl`, `nice -n 10 curl`,
+// `sudo -u nobody curl`, and `for u in a b; do curl $u; done` without scanning
+// arbitrary words, which would flag `man curl` and `echo curl`.
+const RUNNERS = /^(xargs|env|sudo|doas|nohup|time|command|nice|stdbuf|timeout)$/i;
+const KEYWORDS = /^(do|then|else|elif|if|while|until|for|done|fi|exec|then;|\{)$/i;
+/** A wrapper's own operands: `timeout 10`, `nice -n 10`, `sudo -u nobody`. */
+const OPERAND = /^(\d+[smhd]?|[A-Za-z_][\w.-]*)$/;
+const NUMERIC_OPERAND = /^\d+[smhd]?$/;
 
-	const words = tokenize(segment);
+/**
+ * A quoted word is a literal, so its slashes are not a path: `"curl"` is an
+ * invocation, `"curl/wget blocked"` is a grep pattern.
+ */
+function basenameOf(word: Word): string {
+	return word.quoted ? word.text : (word.text.split(/[\\/]/).pop() ?? "");
+}
 
-	// Two failures bracket the walk below, so it is written to the shape of both.
-	// Scanning every word denied `sudo apt install <tool>` and `timeout 5 npm ls
-	// <tool>`, because the tool name appeared as an ARGUMENT to apt and npm.
-	// Consuming exactly one operand after a wrapper then allowed `sudo -u nobody
-	// -g wheel <tool>`, `timeout -k 5 10 <tool>`, `nice -n 19 ionice -c3 <tool>`
-	// and `xargs -a f -n 1 -P 4 <tool>` — real invocations, because a wrapper can
-	// take several operands and a flag can take a value.
-	//
-	// What separates them: a flag means we are still inside a wrapper's options,
-	// and a numeric operand is never a command name. Only a NON-numeric operand is
-	// a candidate command, and one of those ends the wrapper.
+/**
+ * The words a shell would pass through before reaching the command, ending with
+ * the command itself.
+ *
+ * Two failures bracket this walk, so it is written to the shape of both.
+ * Scanning every word denied `sudo apt install <tool>` and `timeout 5 npm ls
+ * <tool>`, because the tool name appeared as an ARGUMENT to apt and npm.
+ * Consuming exactly one operand after a wrapper then allowed `sudo -u nobody
+ * -g wheel <tool>`, `timeout -k 5 10 <tool>`, `nice -n 19 ionice -c3 <tool>`
+ * and `xargs -a f -n 1 -P 4 <tool>` — real invocations, because a wrapper can
+ * take several operands and a flag can take a value.
+ *
+ * What separates them: a flag means we are still inside a wrapper's options, and
+ * a numeric operand is never a command name. Only a NON-numeric operand is a
+ * candidate command, and one of those ends the wrapper.
+ */
+function leadingWords(words: Word[]): Visited[] {
+	const visited: Visited[] = [];
 	let sawWrapper = false;
 	let skippedOperand = false;
-	const NUMERIC_OPERAND = /^\d+[smhd]?$/;
 
 	for (let i = 0; i < words.length; i++) {
 		const word = words[i];
@@ -391,14 +413,7 @@ function segmentInvokesFetchTool(segment: string): boolean {
 			continue;
 		}
 		const basename = basenameOf(word);
-		if (FETCH_TOOLS.test(basename)) return true;
-		if (SHELLS.test(basename)) {
-			// The argument to -c is a script, so scan it as one.
-			const rest = words.slice(i + 1);
-			const flag = rest.findIndex((w) => w.text === "-c");
-			const script = flag >= 0 ? rest[flag + 1] : undefined;
-			return script !== undefined && isFetchCommand(script.text);
-		}
+		visited.push({ word, basename, index: i });
 		if (RUNNERS.test(basename)) {
 			sawWrapper = true;
 			skippedOperand = false;
@@ -411,6 +426,26 @@ function segmentInvokesFetchTool(segment: string): boolean {
 			continue;
 		}
 		break; // an ordinary command: stop before its arguments
+	}
+	return visited;
+}
+
+/** Does one command segment start with a download tool, seeing past wrappers? */
+function segmentInvokesFetchTool(segment: string): boolean {
+	const FETCH_TOOLS = /^(curl|wget\d*|aria2c|httpie|http|xh)$/i;
+	// `bash -c "<script>"` carries commands, unlike every other quoted argument.
+	const SHELLS = /^(bash|sh|zsh|dash|ksh|ash)$/i;
+
+	const words = tokenize(segment);
+	for (const visited of leadingWords(words)) {
+		if (FETCH_TOOLS.test(visited.basename)) return true;
+		if (SHELLS.test(visited.basename)) {
+			// The argument to -c is a script, so scan it as one.
+			const rest = words.slice(visited.index + 1);
+			const flag = rest.findIndex((w) => w.text === "-c");
+			const script = flag >= 0 ? rest[flag + 1] : undefined;
+			return script !== undefined && isFetchCommand(script.text);
+		}
 	}
 	return false;
 }
@@ -437,6 +472,44 @@ function stripHeredocBodies(command: string): string {
 		/<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\r?\n|$)|$)/g,
 		" ",
 	);
+}
+
+/**
+ * Is this command handing HTTP-calling code to an interpreter to run?
+ *
+ * The previous test ran three regexes over the whole command string, so the
+ * pattern only had to APPEAR: `grep -rn "requests.get(" src/`, a commit message
+ * mentioning it, `sed` rewriting it, and a heredoc authoring a Python file that
+ * used it were all denied. Inline HTTP only matters when something executes it,
+ * so the interpreter has to be the command and the code has to be its inline
+ * argument.
+ *
+ * As on the curl path, a heredoc body is not scanned. `python3 - <<PY … PY` is
+ * genuinely execution, so this is a deliberate miss: the block is a redirection
+ * nudge and not a security boundary, and denying every attempt to WRITE such a
+ * file costs more than missing one that runs it.
+ */
+function runsInlineHttp(command: string): boolean {
+	const INTERPRETERS = /^(python[\d.]*|node|deno|bun|ruby|perl|php)$/i;
+	const INLINE_FLAGS = new Set(["-c", "-e", "-E", "-r", "--eval", "--execute"]);
+	const HTTP_CALL = [
+		/fetch\s*\(\s*['"](https?:\/\/|http)/i,
+		/requests\.(get|post|put)\s*\(/i,
+		/http\.(get|request)\s*\(/i,
+	];
+
+	for (const segment of splitCommandPositions(stripHeredocBodies(command))) {
+		const words = tokenize(segment);
+		for (const visited of leadingWords(words)) {
+			if (!INTERPRETERS.test(visited.basename)) continue;
+			for (let i = visited.index + 1; i < words.length - 1; i++) {
+				if (words[i].quoted || !INLINE_FLAGS.has(words[i].text)) continue;
+				const code = words[i + 1].text;
+				if (HTTP_CALL.some((pattern) => pattern.test(code))) return true;
+			}
+		}
+	}
+	return false;
 }
 
 function isFetchCommand(command: string): boolean {
@@ -476,12 +549,7 @@ if (tool === "Bash") {
 	}
 
 	// inline fetch → deny and redirect
-	if (
-		blockCurl &&
-		(/fetch\s*\(\s*['"](https?:\/\/|http)/i.test(command) ||
-			/requests\.(get|post|put)\s*\(/i.test(command) ||
-			/http\.(get|request)\s*\(/i.test(command))
-	) {
+	if (blockCurl && runsInlineHttp(command)) {
 		respond({
 			permissionDecision: "deny",
 			permissionDecisionReason: `${TOOL_PREFIX}: Inline HTTP blocked. Use mcp__${TOOL_PREFIX}__execute(language, code) to run HTTP calls in sandbox, or mcp__${TOOL_PREFIX}__fetch_and_index(url, source) for web pages. ${LOAD_HINT}`,
